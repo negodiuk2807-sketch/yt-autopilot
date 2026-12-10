@@ -2,6 +2,7 @@ edge-tts>=6.1.12
 Pillow>=10.0
 numpy>=1.24
 requests>=2.31
+playwright>=1.44
 google-api-python-client>=2.100
 google-auth>=2.23
 google-auth-httplib2>=0.1.1

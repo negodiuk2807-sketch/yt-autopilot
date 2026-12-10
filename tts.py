@@ -1,14 +1,11 @@
-"""Озвучка edge-tts + пословные тайминги для субтитров."""
-import asyncio
-import os
-import subprocess
+"""Озвучка edge-tts по битам + пословные тайминги."""
+import asyncio, os, subprocess
 from pathlib import Path
-
 import edge_tts
 
-VOICES = {"short": "ru-RU-DmitryNeural", "long": "ru-RU-SvetlanaNeural"}
+VOICES = {"short": "ru-RU-DmitryNeural", "long": "ru-RU-DmitryNeural"}
 RATES = {"short": "+8%", "long": "+0%"}
-GAP = {"short": 0.0, "long": 0.5}  # пауза между разделами, сек
+GAP = {"short": 0.12, "long": 0.3}
 
 
 async def _synth(text, voice, rate, path):
@@ -17,7 +14,7 @@ async def _synth(text, voice, rate, path):
         try:
             try:
                 comm = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
-            except TypeError:  # старые версии edge-tts
+            except TypeError:
                 comm = edge_tts.Communicate(text, voice, rate=rate)
             words = []
             with open(path, "wb") as f:
@@ -36,18 +33,13 @@ async def _synth(text, voice, rate, path):
     raise RuntimeError(f"edge-tts не сработал: {last}")
 
 
-def _run(cmd):
-    subprocess.run(cmd, check=True)
-
-
 def probe(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                        "-of", "default=nw=1:nk=1", str(path)],
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
                        capture_output=True, text=True, check=True)
     return float(r.stdout.strip())
 
 
-def _fallback_words(text, dur):
+def _fallback(text, dur):
     toks = text.split()
     total = sum(len(t) + 1 for t in toks) or 1
     t, out = 0.0, []
@@ -59,30 +51,31 @@ def _fallback_words(text, dur):
 
 
 def synthesize(script, kind, out_dir):
+    """Заполняет start/end/chap у битов. Возвращает (audio.wav, words)."""
     out_dir = Path(out_dir)
     voice = os.environ.get("TTS_VOICE") or VOICES[kind]
-    rate = RATES[kind]
-    words, sections, wavs = [], [], []
-    cursor = 0.0
-    n = len(script["sections"])
-    for i, sec in enumerate(script["sections"]):
-        mp3, wav = out_dir / f"seg{i}.mp3", out_dir / f"seg{i}.wav"
-        w = asyncio.run(_synth(sec["text"], voice, rate, mp3))
-        pad = GAP[kind] if i < n - 1 else 0.0
-        _run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3), "-ar", "24000", "-ac", "1",
-              "-af", f"apad=pad_dur={pad}" if pad else "anull", str(wav)])
+    beats = script["beats"]
+    words, wavs, cursor, seen = [], [], 0.0, set()
+    for i, b in enumerate(beats):
+        mp3, wav = out_dir / f"b{i}.mp3", out_dir / f"b{i}.wav"
+        w = asyncio.run(_synth(b["text"], voice, RATES[kind], mp3))
+        pad = GAP[kind] if i < len(beats) - 1 else 0.0
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3), "-ar", "24000", "-ac", "1",
+                        "-af", f"apad=pad_dur={pad}" if pad else "anull", str(wav)], check=True)
         dur = probe(wav)
         if not w:
-            w = _fallback_words(sec["text"], dur - pad)
-        for a, b, tx in w:
-            words.append({"t0": cursor + a, "t1": cursor + b, "text": tx})
-        sections.append({"start": cursor, "end": cursor + dur})
+            w = _fallback(b["text"], dur - pad)
+        for a, z, tx in w:
+            words.append({"t0": cursor + a, "t1": cursor + z, "text": tx})
+        b["start"], b["end"] = cursor, cursor + dur
+        if kind == "long" and b["sec"] not in seen and b["sec"] < len(script["secs"]):
+            seen.add(b["sec"])
+            b["chap"] = script["secs"][b["sec"]]
         cursor += dur
         wavs.append(wav)
-        print(f"  озвучен раздел {i + 1}/{n}: {dur:.1f} с")
+        print(f"  озвучен бит {i + 1}/{len(beats)}: {dur:.1f} с", flush=True)
     lst = out_dir / "list.txt"
     lst.write_text("".join(f"file '{p.resolve()}'\n" for p in wavs))
     audio = out_dir / "audio.wav"
-    _run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-          "-i", str(lst), "-c", "copy", str(audio)])
-    return audio, words, sections
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(audio)], check=True)
+    return audio, words
